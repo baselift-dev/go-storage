@@ -1,0 +1,261 @@
+name: go-storage-acceptance
+
+x-logging: &bounded-logging
+  driver: json-file
+  options:
+    max-size: 50m
+    max-file: "3"
+
+x-api-environment: &api-environment
+  SERVER_HOST: 0.0.0.0
+  SERVER_PORT: 5000
+  SERVER_ADMIN_PORT: 5001
+  VERSION: acceptance-local
+  STORAGE_BACKEND: s3
+  STORAGE_S3_BUCKET: acceptance-objects
+  STORAGE_S3_ENDPOINT: http://minio:9000
+  STORAGE_S3_REGION: us-east-1
+  STORAGE_S3_FORCE_PATH_STYLE: "true"
+  AWS_ACCESS_KEY_ID: acceptance-minio
+  AWS_SECRET_ACCESS_KEY: acceptance-minio-secret
+  AUTH_JWT_SECRET: acceptance-single-jwt-secret
+  AUTH_ENCRYPTION_KEY: acceptance-control-plane-encryption-key
+  AUTH_URL_SIGNING_JWK_TYPE: HS512
+  S3_PROTOCOL_ENABLED: "true"
+  S3_PROTOCOL_ACCESS_KEY_ID: acceptance-s3
+  S3_PROTOCOL_ACCESS_KEY_SECRET: acceptance-s3-secret
+  TUS_URL_EXPIRY_MS: "3600000"
+  TUS_MAX_CONCURRENT_UPLOADS: "500"
+  STORAGE_EMPTY_BUCKET_MAX: "200000"
+  # The acceptance topology runs two API instances plus a worker and a
+  # single-tenant instance. Keep each process' control/data pool bounded so
+  # the eight-tenant x two-API matrix stays below the PostgreSQL connection
+  # admission gate. Production values must be sized from the real topology.
+  DATABASE_MAX_CONNECTIONS: "8"
+  DATABASE_CONNECTION_TIMEOUT: "3000"
+  DATABASE_STATEMENT_TIMEOUT: "30000"
+  PROMETHEUS_METRICS_ENABLED: "true"
+  VECTOR_ENABLED: "true"
+  VECTOR_BUCKET_PROVIDER: pgvector
+  VECTOR_STORE_MIGRATIONS_ENABLED: "true"
+  VECTOR_MAX_BUCKETS: "20"
+  VECTOR_MAX_INDEXES: "40"
+  ICEBERG_ENABLED: "true"
+  ICEBERG_WAREHOUSE: .
+  ICEBERG_SHARDS: .
+  ICEBERG_CATALOG_URL: http://iceberg-rest:8181/v1
+  ICEBERG_CATALOG_AUTH_TYPE: token
+  ICEBERG_CATALOG_AUTH_TOKEN: acceptance-catalog-token
+  ICEBERG_CATALOG_PATH_MODE: standard
+  ICEBERG_MAX_CATALOGS: "100"
+  ICEBERG_MAX_NAMESPACES: "100"
+  ICEBERG_MAX_TABLES: "100"
+  ICEBERG_BUCKET_DETECTION_SUFFIX: --table-s3
+  ICEBERG_BUCKET_DETECTION_MODE: FULL_PATH
+  ICEBERG_S3_DELETE_ENABLED: "true"
+  PG_QUEUE_ENABLE: "true"
+  PG_QUEUE_CONNECTION_URL: postgresql://postgres:postgres@postgres:5432/control?sslmode=disable
+  PG_QUEUE_POLL_INTERVAL: 250ms
+  PG_QUEUE_RETRY_LIMIT: "20"
+  # Keep terminal queue retention observable but bounded during the 72-hour
+  # acceptance run. Production defaults remain 2h/2d when these are unset.
+  PG_QUEUE_ARCHIVE_COMPLETED_AFTER_SECONDS: "60"
+  PG_QUEUE_DELETE_AFTER_HOURS: "1"
+  PG_QUEUE_DELETE_AFTER_DAYS: "2"
+  DB_BOOTSTRAP_ON_STARTUP: "true"
+
+x-api-common: &api-common
+  image: go-storage-acceptance:local
+  depends_on:
+    postgres:
+      condition: service_healthy
+    minio-setup:
+      condition: service_completed_successfully
+    iceberg-rest:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5000/status"]
+    interval: 3s
+    timeout: 2s
+    retries: 40
+    start_period: 5s
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg15
+    # The acceptance topology opens one pool per tenant on each API.  Keep
+    # enough PostgreSQL headroom for the watchdog's bounded queue probes and
+    # health checks at the 125% overload stage; the default PostgreSQL limit
+    # (100) can reject those observer connections while the service is still
+    # healthy.  Production deployments must size this from their real pool
+    # budgets rather than copying the fixture value.
+    command: ["postgres", "-c", "max_connections=${ACCEPTANCE_POSTGRES_MAX_CONNECTIONS:-512}"]
+    environment:
+      POSTGRES_DB: control
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/10-acceptance.sql:ro
+    ports:
+      - "127.0.0.1:${ACCEPTANCE_POSTGRES_PORT:-15132}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d control"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  minio:
+    image: minio/minio
+    command: server --console-address ":9001" /data
+    environment:
+      MINIO_ROOT_USER: acceptance-minio
+      MINIO_ROOT_PASSWORD: acceptance-minio-secret
+      MINIO_DOMAIN: minio
+      # Bound the Go heap during the sustained large-object workload. Without
+      # this, MinIO's allocator/cache retained roughly 450 MiB above the
+      # baseline and tripped the acceptance leak gate despite releasing it
+      # after the load stopped.
+      GOMEMLIMIT: 512MiB
+    networks:
+      default:
+        aliases:
+          - warehouse--table-s3.minio
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  minio-setup:
+    image: minio/mc
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        mc alias set local http://minio:9000 acceptance-minio acceptance-minio-secret
+        mc mb --ignore-existing local/acceptance-objects
+        mc mb --ignore-existing local/warehouse--table-s3
+    logging: *bounded-logging
+
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1
+    depends_on:
+      minio-setup:
+        condition: service_completed_successfully
+    environment:
+      AWS_ACCESS_KEY_ID: acceptance-minio
+      AWS_SECRET_ACCESS_KEY: acceptance-minio-secret
+      AWS_REGION: us-east-1
+      CATALOG_WAREHOUSE: s3://warehouse--table-s3/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH_STYLE_ACCESS: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://127.0.0.1:8181/v1/config >/dev/null"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+      start_period: 10s
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  api-a:
+    <<: *api-common
+    environment:
+      <<: *api-environment
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/control?sslmode=disable
+      MULTI_TENANT: "true"
+      SERVER_ADMIN_API_KEYS: acceptance-admin-key
+      REQUEST_X_FORWARDED_HOST_REGEXP: "^([a-z0-9-]+)[.]storage[.]local(:[0-9]+)?$"
+      PG_QUEUE_WORKERS_ENABLE: "false"
+    ports:
+      - "127.0.0.1:${ACCEPTANCE_API_A_PORT:-15100}:5000"
+      - "127.0.0.1:${ACCEPTANCE_ADMIN_A_PORT:-15101}:5001"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5001/status"]
+      interval: 3s
+      timeout: 2s
+      retries: 40
+      start_period: 5s
+    logging: *bounded-logging
+
+  api-b:
+    <<: *api-common
+    environment:
+      <<: *api-environment
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/control?sslmode=disable
+      MULTI_TENANT: "true"
+      SERVER_ADMIN_API_KEYS: acceptance-admin-key
+      REQUEST_X_FORWARDED_HOST_REGEXP: "^([a-z0-9-]+)[.]storage[.]local(:[0-9]+)?$"
+      PG_QUEUE_WORKERS_ENABLE: "false"
+    ports:
+      - "127.0.0.1:${ACCEPTANCE_API_B_PORT:-15102}:5000"
+      - "127.0.0.1:${ACCEPTANCE_ADMIN_B_PORT:-15103}:5001"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5001/status"]
+      interval: 3s
+      timeout: 2s
+      retries: 40
+      start_period: 5s
+    logging: *bounded-logging
+
+  worker:
+    image: go-storage-acceptance:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-setup:
+        condition: service_completed_successfully
+    entrypoint: ["/usr/local/bin/storage-worker"]
+    environment:
+      <<: *api-environment
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/control?sslmode=disable
+      MULTI_TENANT: "true"
+      SERVER_ADMIN_API_KEYS: acceptance-admin-key
+      REQUEST_X_FORWARDED_HOST_REGEXP: "^([a-z0-9-]+)[.]storage[.]local(:[0-9]+)?$"
+      PG_QUEUE_WORKERS_ENABLE: "true"
+      # Keep tenant-local delete/webhook queues ahead of the acceptance hot
+      # tenant while retaining a bounded per-tenant connection/concurrency
+      # budget. Production deployments should size these from queue lag and
+      # database/S3 limits rather than copying the fixture blindly.
+      PG_QUEUE_TENANT_JOB_LIMIT: "16"
+      PG_QUEUE_TENANT_CONCURRENCY: "2"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5002/health"]
+      interval: 5s
+      timeout: 2s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  single:
+    <<: *api-common
+    environment:
+      <<: *api-environment
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/storage_single?sslmode=disable
+      VECTOR_DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres?sslmode=disable
+      VECTOR_DATABASE_CREATE: "true"
+      MULTI_TENANT: "false"
+      PROJECT_REF: acceptance-single
+      PG_QUEUE_CONNECTION_URL: postgresql://postgres:postgres@postgres:5432/storage_single?sslmode=disable
+      PG_QUEUE_WORKERS_ENABLE: "true"
+    ports:
+      - "127.0.0.1:${ACCEPTANCE_SINGLE_PORT:-15104}:5000"
+      - "127.0.0.1:${ACCEPTANCE_SINGLE_ADMIN_PORT:-15105}:5001"
+    logging: *bounded-logging
+
+volumes:
+  postgres-data:
+  minio-data:

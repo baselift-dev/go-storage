@@ -1,0 +1,98 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # Give every release a unique, immutable Job name before applying.
+  name: go-storage-migrate-release-id
+  labels:
+    app.kubernetes.io/name: go-storage
+    app.kubernetes.io/component: migrate
+    app.kubernetes.io/part-of: go-storage
+    app.kubernetes.io/version: release-id
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: go-storage
+        app.kubernetes.io/component: migrate
+        app.kubernetes.io/part-of: go-storage
+        app.kubernetes.io/version: release-id
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsUser: 100
+        runAsGroup: 101
+        runAsNonRoot: true
+        fsGroup: 101
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: storage-migrate
+          image: registry.example.com/go-storage@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/storage-migrate
+          envFrom:
+            - configMapRef:
+                name: go-storage-config
+            - secretRef:
+                name: go-storage-migrate-secrets
+          env:
+            - name: DB_BOOTSTRAP_ON_STARTUP
+              value: "true"
+            # Set true only on an isolated, explicitly approved repair Job.
+            - name: DB_BOOTSTRAP_REPAIR
+              value: "false"
+            # Keep true only for the separate, read-only preflight Job. Its
+            # JSON output supplies the exact fingerprint below.
+            - name: DB_MIGRATION_INSPECT_ONLY
+              value: "false"
+            # Fresh databases leave these three values empty/false. Every
+            # non-empty Go-owned upgrade must pin the inspected source, identify
+            # a verified recovery point, and explicitly acknowledge that an
+            # older image is not a proven rollback path. Native Storage schemas
+            # are inspect-only and always refused in place.
+            - name: DB_MIGRATION_SOURCE_FINGERPRINT
+              value: ""
+            - name: DB_MIGRATION_BACKUP_REFERENCE
+              value: ""
+            - name: DB_MIGRATION_ACKNOWLEDGE_NO_BINARY_ROLLBACK
+              value: "false"
+            # Online index/constraint phases are bounded by the Job deadline
+            # and release runbook, not the API's 30-second statement timeout.
+            - name: DATABASE_STATEMENT_TIMEOUT
+              value: "0"
+            - name: DATABASE_MAX_CONNECTIONS
+              value: "4"
+            - name: PG_QUEUE_MAX_CONNECTIONS
+              value: "2"
+            - name: PG_QUEUE_WORKERS_ENABLE
+              value: "false"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 64Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+              ephemeral-storage: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

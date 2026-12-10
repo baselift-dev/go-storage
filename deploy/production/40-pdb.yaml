@@ -1,0 +1,29 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: go-storage-api
+  labels:
+    app.kubernetes.io/name: go-storage
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: go-storage
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: go-storage
+      app.kubernetes.io/component: api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: go-storage-worker
+  labels:
+    app.kubernetes.io/name: go-storage
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: go-storage
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: go-storage
+      app.kubernetes.io/component: worker

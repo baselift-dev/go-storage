@@ -1,0 +1,8 @@
+{
+  "name": "go-storage-iceberg-probe",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1023.0"
+  }
+}

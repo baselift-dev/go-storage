@@ -1,0 +1,9 @@
+.git
+.env
+bin
+coverage
+data
+tmp
+artifacts
+*.md
+/storage-api

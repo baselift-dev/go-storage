@@ -1,0 +1,233 @@
+name: go-storage
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg15
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "15432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    image: minio/minio
+    command: server --console-address ":9001" /data
+    environment:
+      MINIO_ROOT_USER: supa-storage
+      MINIO_ROOT_PASSWORD: secret1234
+      MINIO_DOMAIN: minio
+    networks:
+      default:
+        aliases:
+          - warehouse--table-s3.minio
+    ports:
+      - "19000:9000"
+      - "19001:9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  minio-setup:
+    image: minio/mc
+    depends_on:
+      minio:
+        condition: service_started
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        until mc alias set local http://minio:9000 supa-storage secret1234; do sleep 1; done
+        mc mb --ignore-existing local/supa-storage-bucket
+        mc mb --ignore-existing local/warehouse--table-s3
+
+  storage-api:
+    build:
+      context: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-setup:
+        condition: service_completed_successfully
+    environment:
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 5000
+      SERVER_ADMIN_PORT: 5001
+      VERSION: docker-dev
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres?sslmode=disable
+      STORAGE_BACKEND: s3
+      STORAGE_S3_BUCKET: supa-storage-bucket
+      STORAGE_S3_ENDPOINT: http://minio:9000
+      STORAGE_S3_REGION: us-east-1
+      STORAGE_S3_FORCE_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: supa-storage
+      AWS_SECRET_ACCESS_KEY: secret1234
+      S3_PROTOCOL_ENABLED: ${S3_PROTOCOL_ENABLED:-true}
+      S3_PROTOCOL_ACCESS_KEY_ID: supa-storage
+      S3_PROTOCOL_ACCESS_KEY_SECRET: secret1234
+      AUTH_JWT_SECRET: docker-dev-only
+      AUTH_ENCRYPTION_KEY: ${AUTH_ENCRYPTION_KEY:-docker-dev-only-encryption-key}
+      AUTH_URL_SIGNING_JWK_TYPE: ${AUTH_URL_SIGNING_JWK_TYPE:-HS512}
+      TUS_URL_EXPIRY_MS: ${TUS_URL_EXPIRY_MS:-3600000}
+      TUS_MAX_CONCURRENT_UPLOADS: ${TUS_MAX_CONCURRENT_UPLOADS:-500}
+      STORAGE_EMPTY_BUCKET_MAX: ${STORAGE_EMPTY_BUCKET_MAX:-200000}
+      ICEBERG_ENABLED: ${ICEBERG_ENABLED:-false}
+      ICEBERG_WAREHOUSE: ${ICEBERG_WAREHOUSE:-.}
+      ICEBERG_SHARDS: ${ICEBERG_SHARDS:-.}
+      ICEBERG_CATALOG_URL: ${ICEBERG_CATALOG_URL:-http://iceberg-rest:8181/v1}
+      ICEBERG_CATALOG_AUTH_TYPE: ${ICEBERG_CATALOG_AUTH_TYPE:-token}
+      ICEBERG_CATALOG_AUTH_TOKEN: ${ICEBERG_CATALOG_AUTH_TOKEN:-token}
+      # The bundled Apache fixture exposes the standard REST layout. Production
+      # keeps the application default (warehouse) unless explicitly overridden.
+      ICEBERG_CATALOG_PATH_MODE: ${ICEBERG_CATALOG_PATH_MODE:-standard}
+      ICEBERG_CATALOG_SIGV4_SERVICE: ${ICEBERG_CATALOG_SIGV4_SERVICE:-s3tables}
+      ICEBERG_MAX_CATALOGS: ${ICEBERG_MAX_CATALOGS:-2}
+      ICEBERG_MAX_NAMESPACES: ${ICEBERG_MAX_NAMESPACES:-25}
+      ICEBERG_MAX_TABLES: ${ICEBERG_MAX_TABLES:-10}
+      ICEBERG_BUCKET_DETECTION_SUFFIX: ${ICEBERG_BUCKET_DETECTION_SUFFIX:---table-s3}
+      ICEBERG_BUCKET_DETECTION_MODE: ${ICEBERG_BUCKET_DETECTION_MODE:-FULL_PATH}
+      ICEBERG_S3_DELETE_ENABLED: ${ICEBERG_S3_DELETE_ENABLED:-true}
+      MULTI_TENANT: ${MULTI_TENANT:-false}
+      PROJECT_REF: ${PROJECT_REF:-${TENANT_ID:-storage-single-tenant}}
+      SERVER_ADMIN_API_KEYS: ${SERVER_ADMIN_API_KEYS:-}
+      REQUEST_X_FORWARDED_HOST_REGEXP: "${REQUEST_X_FORWARDED_HOST_REGEXP:-^([a-z0-9-]+)[.]storage[.]local(:[0-9]+)?$}"
+      IMAGE_TRANSFORMATION_ENABLED: "true"
+      IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: ${IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE:-1}
+      IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: ${IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE:-2000}
+      IMGPROXY_URL: http://imgproxy:8080
+      IMGPROXY_REQUEST_TIMEOUT: ${IMGPROXY_REQUEST_TIMEOUT:-15}
+      RENDER_SOURCE_URL: http://storage-api:5000
+      VECTOR_ENABLED: ${VECTOR_ENABLED:-false}
+      VECTOR_BUCKET_PROVIDER: ${VECTOR_BUCKET_PROVIDER:-pgvector}
+      # Native single-tenant pgvector uses this as a maintenance URL and,
+      # unless VECTOR_DATABASE_CREATE=false, derives the storage_vectors DB.
+      VECTOR_DATABASE_URL: ${VECTOR_DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/postgres?sslmode=disable}
+      VECTOR_DATABASE_CREATE: ${VECTOR_DATABASE_CREATE:-true}
+      # Development convenience only. Production should provision pgvector DDL
+      # out of band and keep this false for the runtime role.
+      VECTOR_STORE_MIGRATIONS_ENABLED: ${VECTOR_STORE_MIGRATIONS_ENABLED:-true}
+      VECTOR_MAX_BUCKETS: ${VECTOR_MAX_BUCKETS:-10}
+      VECTOR_MAX_INDEXES: ${VECTOR_MAX_INDEXES:-20}
+      DB_BOOTSTRAP_ON_STARTUP: ${DB_BOOTSTRAP_ON_STARTUP:-true}
+      DB_MIGRATION_SOURCE_FINGERPRINT: ${DB_MIGRATION_SOURCE_FINGERPRINT:-}
+      DB_MIGRATION_BACKUP_REFERENCE: ${DB_MIGRATION_BACKUP_REFERENCE:-}
+      DB_MIGRATION_ACKNOWLEDGE_NO_BINARY_ROLLBACK: ${DB_MIGRATION_ACKNOWLEDGE_NO_BINARY_ROLLBACK:-false}
+      # Required on the API when Iceberg catalog deletion or another durable
+      # cleanup outbox is enabled; also start the workers profile (or an
+      # embedded worker) so accepted cleanup jobs are actually consumed.
+      PG_QUEUE_ENABLE: ${PG_QUEUE_ENABLE:-false}
+      PG_QUEUE_CONNECTION_URL: ${PG_QUEUE_CONNECTION_URL:-}
+      PG_QUEUE_WORKERS_ENABLE: ${PG_QUEUE_WORKERS_ENABLE:-${PG_QUEUE_ENABLE_WORKERS:-false}}
+      PG_QUEUE_POLL_INTERVAL: ${PG_QUEUE_POLL_INTERVAL:-5s}
+      PG_QUEUE_RETRY_LIMIT: ${PG_QUEUE_RETRY_LIMIT:-20}
+      PG_QUEUE_ARCHIVE_COMPLETED_AFTER_SECONDS: ${PG_QUEUE_ARCHIVE_COMPLETED_AFTER_SECONDS:-7200}
+      PG_QUEUE_DELETE_AFTER_DAYS: ${PG_QUEUE_DELETE_AFTER_DAYS:-2}
+      PG_QUEUE_DELETE_AFTER_HOURS: ${PG_QUEUE_DELETE_AFTER_HOURS:-0}
+      PG_QUEUE_RETENTION_DAYS: ${PG_QUEUE_RETENTION_DAYS:-2}
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      WEBHOOK_API_KEY: ${WEBHOOK_API_KEY:-}
+    ports:
+      - "15000:5000"
+      - "15001:5001"
+
+  imgproxy:
+    image: darthsim/imgproxy:v3.26.0
+    environment:
+      IMGPROXY_WRITE_TIMEOUT: "20"
+      IMGPROXY_READ_TIMEOUT: "20"
+      IMGPROXY_REQUESTS_QUEUE_SIZE: "24"
+      IMGPROXY_USE_ETAG: "true"
+      IMGPROXY_ENABLE_WEBP_DETECTION: "true"
+      IMGPROXY_ALLOW_SECURITY_OPTIONS: "true"
+      # Storage sanitizes these details before returning a stable public error.
+      # Keep imgproxy private: exposing this endpoint would expose raw errors.
+      IMGPROXY_DEVELOPMENT_ERRORS_MODE: "true"
+      IMGPROXY_PRESETS: default=width:3000/height:8192
+      IMGPROXY_FORMAT_QUALITY: jpeg=80,avif=62,webp=80
+
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1
+    depends_on:
+      minio-setup:
+        condition: service_completed_successfully
+    environment:
+      AWS_ACCESS_KEY_ID: supa-storage
+      AWS_SECRET_ACCESS_KEY: secret1234
+      AWS_REGION: us-east-1
+      CATALOG_WAREHOUSE: s3://warehouse--table-s3/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH_STYLE_ACCESS: "true"
+    ports:
+      - "18181:8181"
+
+  storage-worker:
+    build:
+      context: .
+    profiles: ["workers"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-setup:
+        condition: service_completed_successfully
+    entrypoint: ["/usr/local/bin/storage-worker"]
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres?sslmode=disable
+      STORAGE_BACKEND: s3
+      STORAGE_S3_BUCKET: supa-storage-bucket
+      STORAGE_S3_ENDPOINT: http://minio:9000
+      STORAGE_S3_REGION: us-east-1
+      STORAGE_S3_FORCE_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: supa-storage
+      AWS_SECRET_ACCESS_KEY: secret1234
+      AUTH_JWT_SECRET: docker-dev-only
+      AUTH_ENCRYPTION_KEY: ${AUTH_ENCRYPTION_KEY:-docker-dev-only-encryption-key}
+      AUTH_URL_SIGNING_JWK_TYPE: ${AUTH_URL_SIGNING_JWK_TYPE:-HS512}
+      TUS_URL_EXPIRY_MS: ${TUS_URL_EXPIRY_MS:-3600000}
+      TUS_MAX_CONCURRENT_UPLOADS: ${TUS_MAX_CONCURRENT_UPLOADS:-500}
+      ICEBERG_ENABLED: ${ICEBERG_ENABLED:-false}
+      ICEBERG_WAREHOUSE: ${ICEBERG_WAREHOUSE:-.}
+      ICEBERG_SHARDS: ${ICEBERG_SHARDS:-.}
+      ICEBERG_CATALOG_URL: ${ICEBERG_CATALOG_URL:-http://iceberg-rest:8181/v1}
+      ICEBERG_CATALOG_AUTH_TYPE: ${ICEBERG_CATALOG_AUTH_TYPE:-token}
+      ICEBERG_CATALOG_AUTH_TOKEN: ${ICEBERG_CATALOG_AUTH_TOKEN:-token}
+      ICEBERG_CATALOG_PATH_MODE: ${ICEBERG_CATALOG_PATH_MODE:-standard}
+      ICEBERG_CATALOG_SIGV4_SERVICE: ${ICEBERG_CATALOG_SIGV4_SERVICE:-s3tables}
+      ICEBERG_MAX_CATALOGS: ${ICEBERG_MAX_CATALOGS:-2}
+      ICEBERG_MAX_NAMESPACES: ${ICEBERG_MAX_NAMESPACES:-25}
+      ICEBERG_MAX_TABLES: ${ICEBERG_MAX_TABLES:-10}
+      ICEBERG_BUCKET_DETECTION_SUFFIX: ${ICEBERG_BUCKET_DETECTION_SUFFIX:---table-s3}
+      ICEBERG_BUCKET_DETECTION_MODE: ${ICEBERG_BUCKET_DETECTION_MODE:-FULL_PATH}
+      ICEBERG_S3_DELETE_ENABLED: ${ICEBERG_S3_DELETE_ENABLED:-true}
+      MULTI_TENANT: ${MULTI_TENANT:-false}
+      REQUEST_X_FORWARDED_HOST_REGEXP: "${REQUEST_X_FORWARDED_HOST_REGEXP:-^([a-z0-9-]+)[.]storage[.]local(:[0-9]+)?$}"
+      PG_QUEUE_ENABLE: "true"
+      PG_QUEUE_CONNECTION_URL: ${PG_QUEUE_CONNECTION_URL:-}
+      PG_QUEUE_POLL_INTERVAL: ${PG_QUEUE_POLL_INTERVAL:-5s}
+      PG_QUEUE_RETRY_LIMIT: ${PG_QUEUE_RETRY_LIMIT:-20}
+      PG_QUEUE_ARCHIVE_COMPLETED_AFTER_SECONDS: ${PG_QUEUE_ARCHIVE_COMPLETED_AFTER_SECONDS:-7200}
+      PG_QUEUE_DELETE_AFTER_DAYS: ${PG_QUEUE_DELETE_AFTER_DAYS:-2}
+      PG_QUEUE_DELETE_AFTER_HOURS: ${PG_QUEUE_DELETE_AFTER_HOURS:-0}
+      PG_QUEUE_RETENTION_DAYS: ${PG_QUEUE_RETENTION_DAYS:-2}
+      PG_QUEUE_TENANT_BATCH_SIZE: ${PG_QUEUE_TENANT_BATCH_SIZE:-32}
+      PG_QUEUE_TENANT_JOB_LIMIT: ${PG_QUEUE_TENANT_JOB_LIMIT:-4}
+      PG_QUEUE_TENANT_CONNECT_TIMEOUT: ${PG_QUEUE_TENANT_CONNECT_TIMEOUT:-5s}
+      DB_BOOTSTRAP_ON_STARTUP: ${DB_BOOTSTRAP_ON_STARTUP:-true}
+      DB_MIGRATION_SOURCE_FINGERPRINT: ${DB_MIGRATION_SOURCE_FINGERPRINT:-}
+      DB_MIGRATION_BACKUP_REFERENCE: ${DB_MIGRATION_BACKUP_REFERENCE:-}
+      DB_MIGRATION_ACKNOWLEDGE_NO_BINARY_ROLLBACK: ${DB_MIGRATION_ACKNOWLEDGE_NO_BINARY_ROLLBACK:-false}
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      WEBHOOK_API_KEY: ${WEBHOOK_API_KEY:-}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5002/health"]
+      interval: 10s
+      timeout: 2s
+      retries: 3
+      start_period: 30s

@@ -1,0 +1,116 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: go-storage-config
+  labels:
+    app.kubernetes.io/name: go-storage
+    app.kubernetes.io/part-of: go-storage
+data:
+  SERVER_HOST: "0.0.0.0"
+  SERVER_PORT: "5000"
+  SERVER_ADMIN_PORT: "5001"
+  VERSION: "replace-with-release-id"
+  NODE_ENV: "production"
+
+  # The reviewed baseline is single tenant. See PRODUCTION_DELIVERY.md before
+  # enabling fleet routing and exposing the admin listener.
+  MULTI_TENANT: "false"
+  PROJECT_REF: "storage-single-tenant"
+  REQUEST_X_FORWARDED_HOST_REGEXP: '^([a-z0-9-]+)[.]storage[.]example[.]com(:[0-9]+)?$'
+  ADMIN_RETURN_TENANT_SENSITIVE_DATA: "false"
+
+  # Runtime processes must never mutate schemas. The storage-migrate Job
+  # explicitly overrides this value and must complete before either Deployment.
+  DB_BOOTSTRAP_ON_STARTUP: "false"
+  DB_MIGRATION_SOURCE_FINGERPRINT: ""
+  # A release that may migrate an existing tenant database must replace this
+  # with the audited fleet backup/PITR manifest and explicitly set the
+  # acknowledgement true. Fresh tenant databases do not require either value.
+  DB_MIGRATION_BACKUP_REFERENCE: ""
+  DB_MIGRATION_ACKNOWLEDGE_NO_BINARY_ROLLBACK: "false"
+  DB_MIGRATIONS_STRATEGY: "on_request"
+  DB_MIGRATIONS_BATCH_SIZE: "200"
+  DB_MIGRATIONS_POLL_INTERVAL: "5s"
+  # Conservative API default. Worker and migration override this separately;
+  # size the rollout maximum, not only the steady replica count.
+  DATABASE_MAX_CONNECTIONS: "12"
+  PG_QUEUE_MAX_CONNECTIONS: "4"
+  DATABASE_CONNECTION_TIMEOUT: "3000"
+  DATABASE_STATEMENT_TIMEOUT: "30000"
+
+  STORAGE_BACKEND: "s3"
+  STORAGE_S3_ENDPOINT: "https://s3.us-east-1.amazonaws.com"
+  STORAGE_S3_BUCKET: "replace-with-production-bucket"
+  STORAGE_S3_REGION: "us-east-1"
+  STORAGE_S3_FORCE_PATH_STYLE: "false"
+  S3_PROTOCOL_ENABLED: "true"
+  # Single-tenant signed URLs use AUTH_JWT_ALGORITHM with AUTH_JWT_SECRET.
+  # AUTH_URL_SIGNING_JWK_TYPE selects only newly generated/rolled multitenant
+  # URL-signing keys; changing it does not replace an existing active key.
+  AUTH_JWT_ALGORITHM: "HS256"
+  AUTH_URL_SIGNING_JWK_TYPE: "HS512"
+  UPLOAD_FILE_SIZE_LIMIT: "52428800"
+  UPLOAD_FILE_SIZE_LIMIT_STANDARD: "52428800"
+  UPLOAD_SIGNED_URL_EXPIRATION_TIME: "60"
+  REQUEST_HARD_LIMITS_ENABLED: "true"
+  STORAGE_EMPTY_BUCKET_MAX: "200000"
+  TUS_URL_EXPIRY_MS: "3600000"
+  # Per-process admission limit, not a cluster-wide quota. Size replicas and
+  # database/backend capacity together; see PRODUCTION_DELIVERY.md.
+  TUS_MAX_CONCURRENT_UPLOADS: "500"
+  TUS_URL_PATH: "/upload/resumable"
+  STORAGE_PUBLIC_URL: "https://replace-with-storage-host.example.com"
+  REQUEST_ALLOW_X_FORWARDED_PATH: "false"
+
+  # The API Deployment overrides PG_QUEUE_WORKERS_ENABLE=false as a second
+  # guard. Only the worker Deployment drains jobs.
+  PG_QUEUE_ENABLE: "true"
+  PG_QUEUE_WORKERS_ENABLE: "false"
+  PG_QUEUE_POLL_INTERVAL: "5s"
+  PG_QUEUE_RETRY_LIMIT: "20"
+  PG_QUEUE_ARCHIVE_COMPLETED_AFTER_SECONDS: "7200"
+  PG_QUEUE_DELETE_AFTER_DAYS: "2"
+  # Zero means no hours override; PG_QUEUE_DELETE_AFTER_DAYS applies.
+  PG_QUEUE_DELETE_AFTER_HOURS: "0"
+  PG_QUEUE_RETENTION_DAYS: "2"
+  PG_QUEUE_TENANT_BATCH_SIZE: "32"
+  PG_QUEUE_TENANT_JOB_LIMIT: "4"
+  PG_QUEUE_TENANT_CONNECT_TIMEOUT: "5s"
+  # The worker binds this health endpoint to loopback. Readiness becomes 204
+  # only after a successful queue poll and turns 503 when progress is stale;
+  # stale-after must remain strictly greater than the poll interval.
+  SERVER_WORKER_HEALTH_PORT: "5002"
+  WORKER_HEALTH_STALE_AFTER: "2m"
+  WEBHOOK_URL: ""
+
+  PROMETHEUS_METRICS_ENABLED: "true"
+  IMAGE_TRANSFORMATION_ENABLED: "false"
+
+  # Vector is intentionally off in the baseline. pgvector is selected but its
+  # extension/schema must be provisioned by the migration identity first.
+  VECTOR_ENABLED: "false"
+  VECTOR_BUCKET_PROVIDER: "pgvector"
+  # With true, VECTOR_DATABASE_URL is a maintenance DB URL and runtime derives
+  # the fixed storage_vectors database on the same server. The migration Job
+  # creates it; runtime identities do not need CREATE DATABASE.
+  VECTOR_DATABASE_CREATE: "true"
+  VECTOR_STORE_MIGRATIONS_ENABLED: "false"
+  VECTOR_MAX_BUCKETS: "10"
+  VECTOR_MAX_INDEXES: "20"
+
+  # Iceberg requires a reachable external REST Catalog. SigV4 is the
+  # production-oriented default, but it is still a target-environment gate;
+  # switch to token only together with the Secret value below.
+  ICEBERG_ENABLED: "false"
+  ICEBERG_CATALOG_URL: "https://replace-with-catalog.example.com/v1"
+  ICEBERG_CATALOG_AUTH_TYPE: "sigv4"
+  ICEBERG_CATALOG_PATH_MODE: "standard"
+  ICEBERG_CATALOG_SIGV4_SERVICE: "s3tables"
+  ICEBERG_WAREHOUSE: "replace-with-warehouse"
+  ICEBERG_SHARDS: ""
+  ICEBERG_MAX_CATALOGS: "2"
+  ICEBERG_MAX_NAMESPACES: "25"
+  ICEBERG_MAX_TABLES: "10"
+  ICEBERG_S3_DELETE_ENABLED: "false"
+  ICEBERG_BUCKET_DETECTION_SUFFIX: "--table-s3"
+  ICEBERG_BUCKET_DETECTION_MODE: "BUCKET"

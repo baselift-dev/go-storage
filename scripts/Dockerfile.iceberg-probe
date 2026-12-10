@@ -1,0 +1,34 @@
+FROM node:22.20.0-alpine3.22@sha256:dbcedd8aeab47fbc0f4dd4bffa55b7c3c729a707875968d467aaaea42d6225af AS dependencies
+
+WORKDIR /probe
+
+# The lock file fixes the complete SDK dependency graph. Updating it is an
+# explicit review event rather than an unrepeatable npm resolution at test time.
+COPY scripts/iceberg-probe/package.json scripts/iceberg-probe/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts
+
+FROM node:22.20.0-alpine3.22@sha256:dbcedd8aeab47fbc0f4dd4bffa55b7c3c729a707875968d467aaaea42d6225af
+
+WORKDIR /probe
+
+# The probe runs directly with node. Keep package managers and their dependency
+# trees out of the runtime image, and pick up patched Alpine runtime libraries.
+RUN apk upgrade --no-cache \
+    && rm -rf \
+        /opt/yarn-v1.22.22 \
+        /usr/local/lib/node_modules/corepack \
+        /usr/local/lib/node_modules/npm \
+    && rm -f \
+        /usr/local/bin/corepack \
+        /usr/local/bin/npm \
+        /usr/local/bin/npx \
+        /usr/local/bin/yarn \
+        /usr/local/bin/yarnpkg
+
+COPY --from=dependencies /probe/node_modules /probe/node_modules
+
+COPY scripts/iceberg-s3-blackbox.cjs /probe/iceberg-s3-blackbox.cjs
+
+USER node
+
+ENTRYPOINT ["node", "/probe/iceberg-s3-blackbox.cjs"]

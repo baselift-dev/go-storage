@@ -1,0 +1,160 @@
+# Default deny applies to API, worker and migration pods. The allow rules below
+# are deliberately explicit, but their CIDRs/selectors are deployment inputs
+# and must be narrowed to the target cluster before rollout.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: go-storage-default-deny
+  labels:
+    app.kubernetes.io/name: go-storage
+    app.kubernetes.io/part-of: go-storage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: go-storage
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: go-storage-api-ingress
+  labels:
+    app.kubernetes.io/name: go-storage
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: go-storage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: go-storage
+      app.kubernetes.io/component: api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Label only the ingress/gateway namespaces that may call Storage.
+        - namespaceSelector:
+            matchLabels:
+              networking.go-storage.io/api-client: "true"
+      ports:
+        - port: 5000
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: go-storage-runtime-egress
+  labels:
+    app.kubernetes.io/name: go-storage
+    app.kubernetes.io/part-of: go-storage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: go-storage
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          - api
+          - worker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        # Replace with the exact PostgreSQL/connection-pooler CIDRs. This
+        # placeholder assumes RFC1918 10/8 addresses.
+        - ipBlock:
+            cidr: 10.0.0.0/8
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        # REVIEW-ONLY PLACEHOLDER, not an approved production rule. HTTPS is
+        # required for S3, external Iceberg Catalog, webhook and optional
+        # image/CDN integrations. Replace 0/0 with provider ranges, a controlled
+        # egress gateway, or CNI FQDN policy before rollout.
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - port: 443
+          protocol: TCP
+---
+# The Admin listener shares the API pods but is exposed through a separate
+# ClusterIP Service and a distinct namespace trust label. Never route port
+# 5001 through the public data-plane ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: go-storage-admin-ingress
+  labels:
+    app.kubernetes.io/name: go-storage
+    app.kubernetes.io/component: admin
+    app.kubernetes.io/part-of: go-storage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: go-storage
+      app.kubernetes.io/component: api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Label only the private operator/control-plane namespace. Admin API
+        # keys remain mandatory in addition to this network boundary.
+        - namespaceSelector:
+            matchLabels:
+              networking.go-storage.io/admin-client: "true"
+      ports:
+        - port: 5001
+          protocol: TCP
+---
+# Migration receives only DNS and database egress. It uses a distinct DB-owner
+# Secret and must never inherit runtime JWT, Admin, object-store, or AWS keys.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: go-storage-migrate-egress
+  labels:
+    app.kubernetes.io/name: go-storage
+    app.kubernetes.io/component: migrate
+    app.kubernetes.io/part-of: go-storage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: go-storage
+      app.kubernetes.io/component: migrate
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        # Replace with the exact database/pooler CIDRs and actual port.
+        - ipBlock:
+            cidr: 10.0.0.0/8
+      ports:
+        - port: 5432
+          protocol: TCP
